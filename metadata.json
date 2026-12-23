@@ -1,0 +1,6 @@
+{
+  "name": "TalentCloud AI",
+  "description": "AI-powered resume screening, explainable candidate evaluation, mock interviews, career guidance, and intelligent recruitment platform.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

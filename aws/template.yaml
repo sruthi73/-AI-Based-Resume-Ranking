@@ -1,0 +1,311 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  TalentCloud AI - Serverless Resume Screening and Candidate Evaluation Platform
+  (S3, SQS, SNS, EventBridge, DynamoDB, API Gateway, Lambda Python 3.12, CloudWatch, IAM)
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 512
+    Tracing: Active
+    Environment:
+      Variables:
+        USERS_TABLE: !Ref UsersTable
+        JOBS_TABLE: !Ref JobsTable
+        CANDIDATES_TABLE: !Ref CandidatesTable
+        HISTORY_TABLE: !Ref UploadHistoryTable
+        AUDIT_TABLE: !Ref AuditLogsTable
+        RESUME_BUCKET: !Ref ResumeBucket
+        PROCESS_QUEUE_URL: !Ref ResumeProcessQueue
+        ALERTS_TOPIC_ARN: !Ref RecruitmentAlertsTopic
+
+Parameters:
+  JwtSecretParam:
+    Type: String
+    NoEcho: true
+    Description: Secret string stored in AWS Secrets Manager / SSM for JWT signing.
+
+Resources:
+  # S3 Bucket for Encrypted Resume Storage
+  ResumeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [PUT, GET]
+            AllowedOrigins: ['*']
+            AllowedHeaders: ['*']
+
+  # SQS Queue + Dead-Letter Queue for Bulk Resume Processing
+  ResumeProcessDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  ResumeProcessQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ResumeProcessDLQ.Arn
+        maxReceiveCount: 3
+
+  # SNS Topic for Recruitment Alerts & Notifications
+  RecruitmentAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: TalentCloud AI Recruitment Alerts
+
+  # DynamoDB Tables
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: EmailIndex
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      SSESpecification:
+        SSEEnabled: true
+
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: job_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: job_id
+          KeyType: HASH
+
+  CandidatesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: candidate_id
+          AttributeType: S
+        - AttributeName: job_id
+          AttributeType: S
+        - AttributeName: match_score
+          AttributeType: N
+      KeySchema:
+        - AttributeName: candidate_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: JobScoreIndex
+          KeySchema:
+            - AttributeName: job_id
+              KeyType: HASH
+            - AttributeName: match_score
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  UploadHistoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: upload_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: upload_id
+          KeyType: HASH
+
+  AuditLogsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: audit_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: audit_id
+          KeyType: HASH
+
+  # API Gateway HTTP API
+  TalentCloudApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+        AllowHeaders: [Authorization, Content-Type]
+        AllowOrigins: ['*']
+
+  # Python 3.12 Lambda Functions
+  RegisterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/
+      Handler: register.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+      Events:
+        RegisterApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TalentCloudApi
+            Path: /auth/register
+            Method: POST
+
+  LoginFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/
+      Handler: login.lambda_handler
+      Environment:
+        Variables:
+          JWT_SECRET: !Ref JwtSecretParam
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+      Events:
+        LoginApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TalentCloudApi
+            Path: /auth/login
+            Method: POST
+
+  PresignedUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/
+      Handler: presigned_url.lambda_handler
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Ref ResumeBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UploadHistoryTable
+      Events:
+        PresignApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TalentCloudApi
+            Path: /resumes/presigned-url
+            Method: POST
+
+  ProcessResumeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/
+      Handler: process_resume.lambda_handler
+      Timeout: 120
+      MemorySize: 1024
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref ResumeBucket
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt ResumeProcessQueue.QueueName
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UploadHistoryTable
+      Events:
+        S3UploadEvent:
+          Type: S3
+          Properties:
+            Bucket: !Ref ResumeBucket
+            Events: s3:ObjectCreated:*
+
+  AnalyzeResumeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/
+      Handler: analyze_resume.lambda_handler
+      Timeout: 120
+      MemorySize: 1024
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CandidatesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref JobsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt RecruitmentAlertsTopic.TopicName
+      Events:
+        SqsTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ResumeProcessQueue.Arn
+            BatchSize: 1
+
+  CandidatesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/
+      Handler: candidates.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CandidatesTable
+      Events:
+        ListCandidates:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TalentCloudApi
+            Path: /candidates
+            Method: GET
+
+  HistoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/
+      Handler: history.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UploadHistoryTable
+      Events:
+        GetHistory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TalentCloudApi
+            Path: /history
+            Method: GET
+
+  ChatbotFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/
+      Handler: chatbot.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref CandidatesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref JobsTable
+      Events:
+        ChatApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TalentCloudApi
+            Path: /chatbot
+            Method: POST
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway HTTP Endpoint
+    Value: !Sub "https://${TalentCloudApi}.execute-api.${AWS::Region}.amazonaws.com"
+  ResumeBucketName:
+    Description: Encrypted S3 bucket for resumes
+    Value: !Ref ResumeBucket
